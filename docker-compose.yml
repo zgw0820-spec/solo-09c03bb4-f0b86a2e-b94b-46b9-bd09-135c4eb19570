@@ -4,6 +4,14 @@ name: gsb-demo
 # shared memory lives in /dev/shm, which is attached to that namespace, so the
 # reviewer sees /dev/shm/gsbmask-0 and /dev/shm/gsbmask-1.  (On a bare host,
 # both processes simply share /dev/shm already.)
+#
+# Restarting the API *process* while keeping this IPC namespace:
+#   scripts/restart_api.sh          # SIGTERM, supervisor loop restarts uvicorn
+#   scripts/restart_api.sh --kill   # SIGKILL, simulates an abnormal crash
+# The Dockerfile's CMD is docker/entrypoint.sh, a restart loop that keeps the
+# container (and its IPC namespace + /dev/shm records) alive.  Do NOT use
+# `docker compose restart api` for the recovery scenario: that recreates the
+# container and its namespaces, and the segments are gone with them.
 services:
   api:
     build: .
@@ -13,11 +21,17 @@ services:
     environment:
       MASK_WIDTH: "64"
       MASK_HEIGHT: "64"
-      MASK_TTL_SECONDS: "8"
+      # Long enough to survive an in-place API process restart (~5-10s) so a
+      # published result can still be claimed by its original id afterwards.
+      MASK_TTL_SECONDS: "30"
       MASK_SLOT_CAPACITY: "2"
       MASK_SHM_PREFIX: "gsbmask"
       SLOT_SWEEP_INTERVAL: "0.25"
       CLAIM_IDLE_TIMEOUT_SECONDS: "300"
+      # Keep /dev/shm slot segments + durable records on uvicorn exit so the
+      # supervisor-restarted API can reconcile them.
+      MASK_UNLINK_ON_CLOSE: "0"
+      GSB_UVICORN_PIDFILE: "/run/gsb-uvicorn.pid"
     ipc: shareable
     shm_size: "16m"
     healthcheck:
@@ -48,4 +62,8 @@ services:
       - "512"
       - --delay-ms
       - "200"
+      - --release-retries
+      - "60"
+      - --release-retry-interval
+      - "0.5"
     restart: unless-stopped

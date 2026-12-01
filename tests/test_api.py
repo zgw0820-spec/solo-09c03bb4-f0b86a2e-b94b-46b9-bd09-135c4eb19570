@@ -26,7 +26,14 @@ def image(size: int = 16, seed: int = 0, defect: bool = True) -> bytes:
 
 
 def settings(**overrides) -> Settings:
-    base = dict(width=16, height=16, ttl_seconds=5.0, capacity=2)
+    base = dict(
+        width=16,
+        height=16,
+        ttl_seconds=5.0,
+        capacity=2,
+        # Test apps use random prefixes; unlink their segments on shutdown.
+        unlink_on_close=True,
+    )
     base.update(overrides)
     return Settings(**base)
 

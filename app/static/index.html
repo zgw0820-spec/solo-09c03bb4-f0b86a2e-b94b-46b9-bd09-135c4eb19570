@@ -25,18 +25,26 @@
   button.secondary { background: transparent; color: inherit; border-color: var(--line); }
   button:disabled { opacity: .45; cursor: not-allowed; }
   input[type=range] { width: 160px; }
+  input[type=text] { font: inherit; font-size: 13px; padding: 7px 10px;
+    border-radius: 7px; border: 1px solid var(--line); background: transparent;
+    color: inherit; }
+  input[type=text]:focus { outline: 2px solid #5b6cf055; border-color: #5b6cf0; }
   label { font-size: 13px; }
   code, .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; }
   .kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 10px; font-size: 13px; }
   .kv div:nth-child(odd) { opacity: .6; }
-  .slot { display: grid; grid-template-columns: 34px 1fr; gap: 8px; align-items: center;
+  .slot { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center;
           padding: 7px 9px; border: 1px solid var(--line); border-radius: 8px;
           margin-bottom: 7px; font-size: 13px; }
-  .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600; }
+  .slot button { padding: 3px 10px; font-size: 12px; border-radius: 6px; }
+  .recovery-title { font-size: 12px; opacity: .65; margin: 2px 0 8px; }
+  .pill { font-size: 11px; padding: 2px 7px; border-radius: 999px; font-weight: 600;
+          white-space: nowrap; }
   .free { background: #22c55e22; color: #16a34a; }
   .published { background: #f59e0b22; color: #d97706; }
   .held { background: #3b82f622; color: #2563eb; }
   .reserved { background: #a855f722; color: #7c3aed; }
+  .discarded { background: #dc262622; color: #dc2626; }
   .log { font-family: ui-monospace, monospace; font-size: 11.5px; max-height: 230px;
          overflow: auto; white-space: pre-wrap; line-height: 1.55; }
   .log .err { color: #dc2626; } .log .ok { color: #16a34a; }
@@ -73,6 +81,12 @@
       <button id="freeRead" class="secondary" disabled>快速读取整张</button>
     </div>
     <div class="row">
+      <input id="claimId" type="text" class="mono" autocomplete="off"
+             placeholder="输入原结果号（API 重启后仍可按号领取期限内掩膜）"
+             style="flex:1;min-width:220px" />
+      <button id="claimById" class="secondary">按号领取并慢读</button>
+    </div>
+    <div class="row">
       <label>块大小 <input type="range" id="chunk" min="64" max="4096" step="64" value="512" /></label>
       <span class="mono" id="chunkVal">512 B</span>
     </div>
@@ -84,19 +98,22 @@
   </section>
 
   <section>
-    <h2>3 · 槽位状态（服务端）</h2>
+    <h2>3 · 槽位状态与启动恢复</h2>
+    <div class="recovery-title">进程重启后启动核对（记录 vs 槽内字节）</div>
+    <div id="recovery"></div>
     <div id="slots"></div>
     <div class="kv" id="poolKv"></div>
-  </section>
-
-  <section>
-    <h2>4 · 本地复核进程</h2>
-    <div class="kv" id="reviewKv">
-      <div>状态</div><div>通过 <code>/api/state</code> 观察事件流</div>
-    </div>
     <div class="row">
       <button id="refresh" class="secondary">刷新</button>
       <button id="expire" class="secondary">清空已过期结果</button>
+    </div>
+  </section>
+
+  <section>
+    <h2>4 · 复核进程与事件</h2>
+    <div class="kv" id="reviewKv">
+      <div>复核进程</div><div>独立进程轮询领取，直读 <code>/dev/shm</code> 后凭原 token 释放</div>
+      <div>重启保 IPC</div><div class="mono">scripts/restart_api.sh（仅重启 API 进程）</div>
     </div>
     <h2 style="margin-top:16px">事件</h2>
     <div class="log" id="log"></div>
@@ -182,6 +199,7 @@ async function submit() {
       return;
     }
     current = body;
+    $('claimId').value = body.result_id;
     $('submitState').textContent = '';
     renderResult(body);
     clearMask();
@@ -204,10 +222,10 @@ function renderResult(body) {
   if (!body) return;
   const rows = [
     ['结果号', body.result_id],
-    ['槽位', String(body.slot)],
+    ['槽位', body.slot != null ? String(body.slot) : '—'],
     ['尺寸', `${body.width}×${body.height}（${body.size} B）`],
-    ['期限', `${body.ttl_seconds} s`],
-    ['摘要', body.digest.slice(0, 16) + '…'],
+    ['期限', body.ttl_seconds != null ? `${body.ttl_seconds} s` : '已领取，跨期限仍可读'],
+    ['摘要', body.digest ? body.digest.slice(0, 16) + '…' : '—'],
   ];
   for (const [k, v] of rows) {
     const a = document.createElement('div'); a.textContent = k;
@@ -224,32 +242,100 @@ function clearMask() {
   ctx.fillRect(0, 0, W, H);
 }
 
-async function claimResult() {
-  if (!current) return;
+const STATUS_LABEL = {
+  free: '空闲', published: '待领取', held: '领取中', reserved: '写入中',
+};
+const RECOVERY_TEXT = {
+  new_free: '新建空槽',
+  recovered_free: '已恢复 · 空槽',
+  recovered_published: '已恢复 · 待领取',
+  recovered_held: '已恢复 · 领取中',
+  discarded: '已丢弃 · 已清空',
+};
+const REASON_TEXT = {
+  expired_unclaimed: '过期未领',
+  content_corrupt: '内容损坏（摘要不符）',
+  write_interrupted: '写入中断（未提交）',
+  header_corrupt: '槽位记录损坏',
+};
+const EVENT_TEXT = {
+  published: '发布', claimed: '领取', released: '释放', expired: '过期回收',
+  aborted: '中止归还', idle_claim_reclaimed: '空闲领取回收',
+  release_ignored: '释放忽略',
+  recovery_new_slot: '启动恢复 · 新建空槽',
+  recovery_free: '启动恢复 · 空槽',
+  recovery_published: '启动恢复 · 已发布（原结果号可领）',
+  recovery_held: '启动恢复 · 已领取（原 token 保留）',
+  recovery_discarded: '启动恢复 · 丢弃槽位',
+};
+
+async function claimFor(rid) {
   try {
-    const res = await fetch(`/api/results/${current.result_id}/claim`, { method: 'POST' });
-    const body = await res.json();
+    const res = await fetch(`/api/results/${encodeURIComponent(rid)}/claim`, { method: 'POST' });
+    const body = await res.json().catch(() => ({}));
     if (!res.ok) {
       toast(`领取失败：${body.error?.code || res.status}`);
-      log(`领取失败 ${current.result_id.slice(0, 8)}：${body.error?.code}`, 'err');
+      log(`领取失败 ${String(rid).slice(0, 8)}：${body.error?.code || res.status}`, 'err');
       return null;
     }
-    activeClaim = body;
-    log(`领取成功 token ${body.claim_token.slice(0, 8)}，跨期限仍可读`, 'ok');
+    log(`领取成功 ${body.result_id.slice(0, 8)} token ${body.claim_token.slice(0, 8)}，跨期限仍可读`, 'ok');
     return body;
   } catch (err) {
     toast(`领取失败：${err}`);
+    log(`领取失败：${err}`, 'err');
     return null;
   }
 }
 
+async function claimResult() {
+  if (!current) return null;
+  return claimFor(current.result_id);
+}
+
+function adoptClaim(claim) {
+  // Point the result panel / section-2 buttons at an arbitrarily claimed id
+  // (e.g. a recovered result entered after an API restart).  The claim
+  // response has no slot index; derive it from the segment name "<prefix>-<i>".
+  const slotFromName = Number(String(claim.shm_name || '').split('-').pop());
+  current = {
+    result_id: claim.result_id,
+    slot: Number.isInteger(slotFromName) ? slotFromName : null,
+    digest: claim.digest,
+    width: claim.width,
+    height: claim.height,
+    size: claim.size,
+    ttl_seconds: null,
+    stats: claim.stats,
+  };
+  renderResult(current);
+  clearMask();
+  $('claim').disabled = false;
+  $('freeRead').disabled = false;
+}
+
+async function claimAndRead(rid) {
+  if (reading) { toast('正在慢读，请稍候'); return; }
+  rid = (rid || '').trim();
+  if (!rid) { toast('请输入结果号'); return; }
+  const claim = await claimFor(rid);
+  if (!claim) return;
+  activeClaim = claim;
+  adoptClaim(claim);
+  await runSlowRead(claim);
+}
+
 async function slowRead() {
   if (reading || !current) return;
+  const claim = activeClaim || (await claimResult());
+  if (!claim) return;
+  await runSlowRead(claim);
+}
+
+async function runSlowRead(claim) {
   reading = true;
   $('claim').disabled = true;
   $('freeRead').disabled = true;
-  const claim = activeClaim || (await claimResult());
-  if (!claim) { reading = false; $('claim').disabled = false; $('freeRead').disabled = false; return; }
+  $('claimById').disabled = true;
 
   const chunk = Number($('chunk').value);
   const delay = Number($('delay').value);
@@ -287,7 +373,7 @@ async function slowRead() {
       setReadKv('块数', String(chunks));
       setReadKv('耗时', `${((performance.now() - started) / 1000).toFixed(2)} s`);
     }
-    log(`慢读完成 ${bytes} B，释放本次占用`, 'ok');
+    log(`慢读完成 ${claim.result_id.slice(0, 8)} ${bytes} B，释放本次占用`, 'ok');
   } catch (err) {
     log(`读取中断：${err}（服务端释放占用）`, 'err');
   } finally {
@@ -295,6 +381,7 @@ async function slowRead() {
     activeClaim = null;
     $('claim').disabled = false;
     $('freeRead').disabled = false;
+    $('claimById').disabled = false;
     refresh();
   }
 }
@@ -333,20 +420,34 @@ async function refresh() {
     const res = await fetch('/api/state');
     const s = await res.json();
     updateEventLog(s.events || []);
+    renderRecovery(s.recovery || []);
     const holder = $('slots');
     holder.innerHTML = '';
     for (const slot of s.slots) {
       const row = document.createElement('div');
       row.className = 'slot';
-      row.innerHTML = `<span class="pill ${slot.status}">${slot.status}</span>
-        <span class="mono">#${slot.slot} ${slot.result_id ? slot.result_id.slice(0, 8) : '—'}
-        ${slot.status === 'published' ? `· ${slot.expires_in}s` : ''}</span>`;
+      const idPart = slot.result_id ? slot.result_id.slice(0, 8) : '—';
+      const countdown = slot.status === 'published' ? ` · ${slot.expires_in}s` : '';
+      row.innerHTML = `<span class="pill ${slot.status}">${STATUS_LABEL[slot.status] || slot.status}</span>
+        <span class="mono">#${slot.slot} ${idPart}${countdown}</span>`;
+      if (slot.status === 'published' && slot.result_id) {
+        const btn = document.createElement('button');
+        btn.className = 'secondary';
+        btn.textContent = '领取慢读';
+        btn.title = '按原结果号领取并慢读（API 重启后同样可用）';
+        btn.onclick = () => claimAndRead(slot.result_id);
+        row.append(btn);
+      } else {
+        row.append(document.createElement('span'));
+      }
       holder.append(row);
     }
     const pool = $('poolKv');
     pool.innerHTML = '';
+    const discarded = (s.recovery || []).filter((r) => r.outcome === 'discarded').length;
     const rows = [
       ['空闲槽', `${s.free} / ${s.capacity}`],
+      ['启动丢弃', String(discarded)],
       ['模型运行', String(s.model_runs)],
       ['检测请求', String(s.inspect_requests)],
       ['尺寸', `${s.width}×${s.height}`],
@@ -357,6 +458,35 @@ async function refresh() {
       pool.append(a, b);
     }
   } catch (err) { /* transient */ }
+}
+
+function renderRecovery(rep) {
+  const box = $('recovery');
+  if (!rep || !rep.length) {
+    box.innerHTML = '<div class="recovery-title" style="opacity:.55">本次启动暂无槽位恢复记录</div>';
+    return;
+  }
+  box.innerHTML = '';
+  for (const r of rep) {
+    const row = document.createElement('div');
+    row.className = 'slot';
+    const pillCls = r.outcome === 'discarded'
+      ? 'discarded'
+      : r.outcome === 'recovered_published'
+        ? 'published'
+        : r.outcome === 'recovered_held'
+          ? 'held'
+          : 'free';
+    const who = r.result_id ? ` · ${r.result_id.slice(0, 8)}` : '';
+    const ttl = r.outcome === 'recovered_published' && r.expires_in != null
+      ? ` · 期限余 ${r.expires_in}s` : '';
+    const reason = r.outcome === 'discarded' && r.reason
+      ? ` · <span style="color:#dc2626">丢弃原因：${REASON_TEXT[r.reason] || r.reason}</span>`
+      : '';
+    row.innerHTML = `<span class="pill ${pillCls}">${RECOVERY_TEXT[r.outcome] || r.outcome}</span>
+      <span class="mono">#${r.slot}${who}${ttl}${reason}</span><span></span>`;
+    box.append(row);
+  }
 }
 
 async function expireNow() {
@@ -374,7 +504,8 @@ function updateEventLog(events) {
     seenEvents.add(key);
     const who = e.result_id ? ` · ${e.result_id.slice(0, 8)}` : '';
     const slot = e.slot !== undefined ? ` slot=${e.slot}` : '';
-    log(`${e.kind}${slot}${who}`);
+    const reason = e.reason ? `（${REASON_TEXT[e.reason] || e.reason}）` : '';
+    log(`${EVENT_TEXT[e.kind] || e.kind}${slot}${who}${reason}`);
   }
 }
 
@@ -384,6 +515,10 @@ $('claim').onclick = slowRead;
 $('freeRead').onclick = freeRead;
 $('refresh').onclick = refresh;
 $('expire').onclick = expireNow;
+$('claimById').onclick = () => claimAndRead($('claimId').value);
+$('claimId').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') claimAndRead($('claimId').value);
+});
 $('chunk').oninput = (e) => { $('chunkVal').textContent = `${e.target.value} B`; };
 $('delay').oninput = (e) => { $('delayVal').textContent = `${e.target.value} ms`; };
 

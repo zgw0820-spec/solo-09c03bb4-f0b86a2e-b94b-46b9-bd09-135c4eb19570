@@ -1,0 +1,16 @@
+# Keep the Docker build context small and avoid copying host artifacts.
+.git/
+.venv/
+venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.log
+/tmp/
+.DS_Store
+# Tests and local self-test scripts are not needed in the runtime image
+# (the image runs uvicorn via docker/entrypoint.sh or app.reviewer).
+tests/
+scripts/

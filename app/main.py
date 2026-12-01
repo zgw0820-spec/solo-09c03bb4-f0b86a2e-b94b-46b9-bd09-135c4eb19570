@@ -34,6 +34,7 @@ def create_app(
     settings: Optional[Settings] = None,
     model: Callable = default_model.infer,
     clock: Callable[[], float] = time.monotonic,
+    wall_clock: Callable[[], float] = time.time,
 ) -> FastAPI:
     settings = settings or Settings.from_env()
 
@@ -46,6 +47,8 @@ def create_app(
             prefix=settings.shm_prefix,
             clock=clock,
             claim_idle_timeout=settings.claim_idle_timeout,
+            wall_clock=wall_clock,
+            unlink_on_close=settings.unlink_on_close,
         )
         app.state.slots = slots
         app.state.settings = settings
@@ -125,8 +128,14 @@ def create_app(
             "model_runs": app.state.model_runs,
             "inspect_requests": app.state.inspect_requests,
             "active_streams": app.state.active_streams,
+            "recovery": slots().recovery_report(),
             "events": slots().events()[-30:],
         }
+
+    @app.get("/api/recovery")
+    def recovery():
+        """Per-slot startup reconciliation results and discard reasons."""
+        return {"recovery": slots().recovery_report()}
 
     @app.get("/api/results")
     def list_results():

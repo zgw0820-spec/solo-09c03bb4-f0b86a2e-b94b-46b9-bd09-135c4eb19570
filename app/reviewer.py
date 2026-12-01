@@ -80,6 +80,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-results", type=int, default=0,
                         help="stop after this many reviewed results (0 = forever)")
     parser.add_argument("--once", action="store_true", help="poll once and exit")
+    parser.add_argument("--release-retries", type=int, default=30,
+                        help="attempts to POST the release with the original token")
+    parser.add_argument("--release-retry-interval", type=float, default=0.5,
+                        help="seconds between release attempts (covers API restart)")
     args = parser.parse_args(argv)
 
     import httpx
@@ -162,18 +166,46 @@ def review_one(session, args, item: dict) -> bool:
         return False
     finally:
         if claim is not None:
-            try:
-                released = session.post(
-                    f"{args.base_url}/api/results/{rid}/release",
-                    json={"claim_token": claim["claim_token"]},
-                    timeout=10,
-                ).json()
+            token = claim["claim_token"]
+            # The mask was read straight from the shared segment, so an API
+            # restart in the middle of the slow read does not interrupt us.
+            # The release must use the *original* token; retry through the
+            # short window while the restarted API is coming back and
+            # reconciling the held record.
+            released = False
+            last_exc = None
+            for attempt in range(max(1, args.release_retries)):
+                try:
+                    result = session.post(
+                        f"{args.base_url}/api/results/{rid}/release",
+                        json={"claim_token": token},
+                        timeout=10,
+                    ).json()
+                    released = bool(result.get("released"))
+                    print(
+                        f"[reviewer] {rid[:8]} release released={released}"
+                        f" (attempt {attempt + 1})",
+                        flush=True,
+                    )
+                    if released or result.get("reason") in {
+                        "stale_or_unknown_result",
+                        "stale_claim_token",
+                    }:
+                        # The claim is gone (already released / reaped); the
+                        # original token can never free a different occupant.
+                        break
+                except Exception as exc:  # connection refused while API restarts
+                    last_exc = exc
+                    print(
+                        f"[reviewer] {rid[:8]} release attempt {attempt + 1} failed: {exc}",
+                        flush=True,
+                    )
+                time.sleep(args.release_retry_interval)
+            if not released and last_exc is not None:
                 print(
-                    f"[reviewer] {rid[:8]} release released={released.get('released')}",
+                    f"[reviewer] {rid[:8]} release did not complete: {last_exc}",
                     flush=True,
                 )
-            except Exception as exc:
-                print(f"[reviewer] {rid[:8]} release failed: {exc}", flush=True)
 
 
 if __name__ == "__main__":

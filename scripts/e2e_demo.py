@@ -72,7 +72,9 @@ def run_server(app) -> tuple[uvicorn.Server, threading.Thread]:
 
 
 def scenario_main() -> dict:
-    settings = Settings(width=64, height=64, ttl_seconds=1.5, capacity=2)
+    settings = Settings(
+        width=64, height=64, ttl_seconds=1.5, capacity=2, unlink_on_close=True
+    )
     app = create_app(settings=settings)
     server, thread = run_server(app)
     results: dict = {}
@@ -149,7 +151,9 @@ def scenario_model_failure() -> dict:
     def broken(_pixels):
         raise RuntimeError("simulated model failure")
 
-    settings = Settings(width=64, height=64, ttl_seconds=5, capacity=2)
+    settings = Settings(
+        width=64, height=64, ttl_seconds=5, capacity=2, unlink_on_close=True
+    )
     app = create_app(settings=settings, model=broken)
     server, thread = run_server(app)
     try:
