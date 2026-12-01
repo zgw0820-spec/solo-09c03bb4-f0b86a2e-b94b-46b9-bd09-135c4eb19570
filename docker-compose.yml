@@ -1,0 +1,51 @@
+name: gsb-demo
+
+# The API and the reviewer share the API container's IPC namespace.  POSIX
+# shared memory lives in /dev/shm, which is attached to that namespace, so the
+# reviewer sees /dev/shm/gsbmask-0 and /dev/shm/gsbmask-1.  (On a bare host,
+# both processes simply share /dev/shm already.)
+services:
+  api:
+    build: .
+    image: gsb-demo-api:local
+    ports:
+      - "8000:8000"
+    environment:
+      MASK_WIDTH: "64"
+      MASK_HEIGHT: "64"
+      MASK_TTL_SECONDS: "8"
+      MASK_SLOT_CAPACITY: "2"
+      MASK_SHM_PREFIX: "gsbmask"
+      SLOT_SWEEP_INTERVAL: "0.25"
+      CLAIM_IDLE_TIMEOUT_SECONDS: "300"
+    ipc: shareable
+    shm_size: "16m"
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+    restart: unless-stopped
+
+  reviewer:
+    image: gsb-demo-api:local
+    depends_on:
+      api:
+        condition: service_healthy
+    environment:
+      API_BASE_URL: "http://api:8000"
+      MASK_SHM_PREFIX: "gsbmask"
+    ipc: "service:api"
+    command:
+      - python
+      - -m
+      - app.reviewer
+      - --base-url
+      - "http://api:8000"
+      - --chunk
+      - "512"
+      - --delay-ms
+      - "200"
+    restart: unless-stopped
